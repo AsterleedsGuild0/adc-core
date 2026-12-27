@@ -281,6 +281,20 @@ impl CameraTarget {
         memory: &impl Memory,
         image: Image,
     ) -> io::Result<Option<CameraPose>> {
+        self.read_with_pose_source(memory, image, || None)
+    }
+
+    /// Reads the camera pose while strictly enforcing target revocation (`floor`), local-view
+    /// ownership (`same_view` before and after the pose), and monotonic battle clock progression.
+    /// When `fast_pose` returns `Some(pose)` (such as a Phase 2 hook seq-lock slot), it avoids
+    /// reading `CameraController` through `reader.camera(image)` while keeping every ownership
+    /// and view-switch guard intact; returning `None` falls back to `reader.camera(image)`.
+    pub fn read_with_pose_source(
+        &self,
+        memory: &impl Memory,
+        image: Image,
+        fast_pose: impl FnOnce() -> Option<CameraPose>,
+    ) -> io::Result<Option<CameraPose>> {
         let root = image.battle_root()?;
         let scope = &self.scope;
         require(root == scope.root, "camera battle image changed")?;
@@ -318,7 +332,9 @@ impl CameraTarget {
         // are checked once, after the pose.
         let check_view = || require(reader.same_view(&scope.local)?, "camera view changed");
         check_view()?;
-        let pose = reader.camera(image).ok();
+        let pose = fast_pose()
+            .filter(CameraPose::valid)
+            .or_else(|| reader.camera(image).ok());
         check_view()?;
         // A forward tick is normal, including during this read. A rewind is not.
         let (frame, time) = reader.checked_clock(&battle)?;
@@ -4741,6 +4757,47 @@ mod tests {
             "expected BoardMode::Skip ({}) < BoardMode::AllSeats ({})",
             skip_mem.1.get(),
             all_mem.1.get()
+        );
+    }
+
+    #[test]
+    fn read_with_pose_source_enforces_view_switch_and_revocation_guards() {
+        let mut scene = Scene::new();
+        let mut decoder = Decoder::default();
+        let _ = decoder.sample_stats(&scene, IMAGE).unwrap();
+        let target = decoder.camera_target().expect("camera target");
+        let injected = CameraPose {
+            position: [1.0, 2.0, -9.0],
+            rotation: [0.0, 0.0, 0.0, 1.0],
+            vertical_fov: 40.0,
+        };
+        assert_eq!(
+            target
+                .read_with_pose_source(&scene, IMAGE, || Some(injected))
+                .unwrap(),
+            Some(injected)
+        );
+        // Switching viewed seat must reject even when fast_pose supplies a valid pose.
+        scene.u32(OBSERVER + 0x18 + 4, 2); // observer view != SEAT
+        assert!(
+            target
+                .read_with_pose_source(&scene, IMAGE, || Some(injected))
+                .is_err()
+        );
+        // Restoring view succeeds, then revoking the target via a phase transition rejects.
+        scene.u32(OBSERVER + 0x18 + 4, SEAT);
+        assert_eq!(
+            target
+                .read_with_pose_source(&scene, IMAGE, || Some(injected))
+                .unwrap(),
+            Some(injected)
+        );
+        scene.phase(2, 0);
+        let _ = decoder.sample_stats(&scene, IMAGE).unwrap();
+        assert!(
+            target
+                .read_with_pose_source(&scene, IMAGE, || Some(injected))
+                .is_err()
         );
     }
 }
